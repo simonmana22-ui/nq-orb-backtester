@@ -30,6 +30,16 @@ python backtest.py --grid             # compare range lengths, stops and targets
 python backtest.py --max-risk 250 --range-minutes 30 --rr 2
 ```
 
+### Using a TradingView export
+
+On tradingview.com, open an `MNQ1!` (or `NQ1!`) 5-minute chart, export the chart data
+(time format can be either option), then:
+
+```bash
+python backtest.py --csv MNQ1_5m.csv
+python backtest.py --csv MNQ1_5m.csv --grid
+```
+
 Price data is saved to `nq_5m.csv` and grows each time you use `--refresh`
 (Yahoo only serves the last 60 days of 5-minute candles). CSV files are kept out of git.
 
