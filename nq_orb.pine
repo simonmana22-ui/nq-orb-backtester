@@ -1,0 +1,88 @@
+//@version=6
+strategy("NQ Opening Range Breakout", overlay = true, initial_capital = 50000,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.50,
+     slippage = 1, max_labels_count = 500)
+
+// ── Settings (change these in the script's Settings panel) ──
+tz           = "America/New_York"
+rangeSess    = input.session("0930-0945", "Opening range (New York time)")
+tradeSess    = input.session("0945-1200", "Only take signals in this window")
+flatSess     = input.session("1555-1600", "Close any open trade at")
+stopMode     = input.string("Middle of range", "Stop placement", options = ["Middle of range", "Other side of range"])
+rr           = input.float(1.0, "Target (x the risk)", step = 0.25)
+pointValue   = input.float(2.0, "Dollars per point (MNQ = 2, NQ = 20)")
+maxRisk      = input.float(300, "Max dollars to risk per trade")
+maxContracts = input.int(5, "Max contracts", minval = 1)
+
+// ── Time windows ──
+inRange = not na(time(timeframe.period, rangeSess, tz))
+inTrade = not na(time(timeframe.period, tradeSess, tz))
+isFlat  = not na(time(timeframe.period, flatSess, tz))
+
+var float orHigh    = na
+var float orLow     = na
+var bool  doneToday = false
+var float stopPx    = na
+var float targetPx  = na
+
+// ── Build the opening range ──
+if inRange and not inRange[1]
+    orHigh    := high
+    orLow     := low
+    doneToday := false
+    stopPx    := na
+    targetPx  := na
+else if inRange
+    orHigh := math.max(orHigh, high)
+    orLow  := math.min(orLow, low)
+
+rangeReady = not inRange and not na(orHigh)
+canSignal  = rangeReady and inTrade and not doneToday and strategy.position_size == 0
+goLong     = canSignal and close > orHigh
+goShort    = canSignal and close < orLow
+
+// ── One signal per day: entry, stop, target, size ──
+if goLong or goShort
+    float mid      = (orHigh + orLow) / 2
+    float entryPx  = close
+    float stopLvl  = stopMode == "Middle of range" ? mid : (goLong ? orLow : orHigh)
+    float riskPts  = math.abs(entryPx - stopLvl)
+    float tgtLvl   = goLong ? entryPx + rr * riskPts : entryPx - rr * riskPts
+    int   qty      = math.min(maxContracts, math.floor(maxRisk / (riskPts * pointValue)))
+    string side    = goLong ? "LONG" : "SHORT"
+    doneToday := true
+    if qty >= 1
+        stopPx   := stopLvl
+        targetPx := tgtLvl
+        if goLong
+            strategy.entry("Long", strategy.long, qty = qty)
+            strategy.exit("Long exit", "Long", stop = stopLvl, limit = tgtLvl)
+        else
+            strategy.entry("Short", strategy.short, qty = qty)
+            strategy.exit("Short exit", "Short", stop = stopLvl, limit = tgtLvl)
+        string msg = side + " NQ breakout\nEntry ~" + str.tostring(entryPx, format.mintick) +
+             "\nStop " + str.tostring(stopLvl, format.mintick) +
+             "\nTarget " + str.tostring(tgtLvl, format.mintick) +
+             "\nContracts " + str.tostring(qty) + " (risk $" + str.tostring(qty * riskPts * pointValue, "#") + ")"
+        label.new(bar_index, goLong ? low : high, msg, style = goLong ? label.style_label_up : label.style_label_down,
+             color = goLong ? color.teal : color.red, textcolor = color.white, size = size.small)
+        alert(msg, alert.freq_once_per_bar_close)
+    else
+        string skipMsg = side + " signal SKIPPED: 1 contract would risk $" + str.tostring(riskPts * pointValue, "#") +
+             ", over your $" + str.tostring(maxRisk, "#") + " limit"
+        label.new(bar_index, goLong ? low : high, skipMsg, style = goLong ? label.style_label_up : label.style_label_down,
+             color = color.gray, textcolor = color.white, size = size.small)
+        alert(skipMsg, alert.freq_once_per_bar_close)
+
+// ── End of day: close out and reset ──
+if isFlat and not isFlat[1]
+    strategy.close_all(comment = "End of day")
+    orHigh := na
+    orLow  := na
+
+// ── Drawing ──
+bgcolor(inRange ? color.new(color.blue, 88) : na, title = "Opening range window")
+plot(orHigh, "Range high", color.teal, 2, plot.style_linebr)
+plot(orLow, "Range low", color.red, 2, plot.style_linebr)
+plot(strategy.position_size != 0 ? stopPx : na, "Stop", color.orange, 1, plot.style_linebr)
+plot(strategy.position_size != 0 ? targetPx : na, "Target", color.lime, 1, plot.style_linebr)

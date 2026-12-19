@@ -1,0 +1,3 @@
+# Price data and trade logs stay on your own computer
+*.csv
+__pycache__/
