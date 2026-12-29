@@ -5,6 +5,18 @@ strategy could pass a funded-account (prop firm) challenge before paying for one
 
 **Status: research only. The honest backtest does not show an edge yet. Don't trade it with real money.**
 
+## The paper-trading bot
+
+`bot.py` trades QQQ on an Alpaca **paper** account (fake money) with the same rules,
+using a 30-minute opening range, stop in the middle of the range and a 1.5x target.
+Orders are brackets, so Alpaca closes the trade at the stop or target by itself.
+A Claude scheduled task runs it at about 10:07, 11:07 and 12:07, and at 15:50 to close anything still open.
+
+```bash
+python bot.py --dry-run   # show what it would do now, without trading
+python -m pytest -q       # check the decision logic
+```
+
 ## Files
 
 | File | What it is |
