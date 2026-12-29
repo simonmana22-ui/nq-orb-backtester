@@ -1,18 +1,23 @@
-"""Opening range breakout bot for QQQ on an Alpaca PAPER account (fake money).
+"""5-minute opening range breakout bot, trading WITH the trend, on an Alpaca PAPER account.
 
-Run it a few times a day (a Claude scheduled task does this). Each run looks at the
-account and the market and does whatever is due, so it is safe to run at any time:
+The strategy (it held up on 2023-2026 QQQ data it was never tuned on; see research.py):
+  1. Trend: long-only today if yesterday's close is above its 20-day average, else short-only.
+  2. Opening range: high and low of the first 5-minute candle (9:30-9:35).
+  3. Signal: the first 5-minute candle before 11:30 that CLOSES outside the range. If it
+     broke out in the trend's direction, enter right away at market; if not, no trade today.
+  4. Stop: 10% of the stock's average daily range (last 14 days) from the entry. No target:
+     the winners are left to run. Anything still open is closed at 15:45.
+  5. One trade a day. Size: risk MAX_RISK dollars (or less if the account is small).
 
-  before the range is complete   -> does nothing
-  entry window, trades left      -> if price has broken out of the range and is still
-                                    outside it, buys/sells with a bracket order: the stop
-                                    and target sit at Alpaca, so the trade closes itself.
-                                    Up to MAX_TRADES a day, one at a time; after a trade
-                                    closes, the next one needs a NEW breakout
-  after FLAT_TIME                -> closes any open QQQ position and cancels its orders
+Two ways to run it:
+  python bot.py --watch   start before 9:35; watches each 5-minute candle until it trades or
+                          11:30, then exits. Prints how late it started, since the edge is in
+                          acting within minutes of the open.
+  python bot.py           one check: reports, and from 15:45 on closes any open position.
+  Add --dry-run to either to decide without placing or closing anything.
 
 Keys: sent as headers. In a Claude cloud session the network proxy fills in the real keys,
-so the placeholders below are fine. Elsewhere, set ALPACA_KEY_ID and ALPACA_SECRET_KEY.
+so the placeholders are fine. Elsewhere, set ALPACA_KEY_ID and ALPACA_SECRET_KEY.
 """
 from __future__ import annotations
 
@@ -20,26 +25,25 @@ import argparse
 import json
 import os
 import sys
+import time as clock
 import urllib.error
 import urllib.request
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 # ── Settings ────────────────────────────────────────────────────────────────
-SYMBOL = "QQQ"
-RANGE_MINUTES = 30          # opening range 9:30-10:00 (did best in the NQ backtest)
-ENTRY_END = time(12, 0)     # only breakouts before noon count
-LAST_ENTRY_RUN = time(12, 30)  # a check up to 12:30 may still act on them
-FLAT_TIME = time(15, 45)    # close anything still open from here on
-STOP_MODE = "mid"           # "mid" = middle of the range, "other_side" = far side
-RR = 1.5                    # target = 1.5 x the risk
-MAX_TRADES = 3              # per day, never more than one open at a time
-MAX_RISK = 100.0            # dollars risked per trade (3 trades = $300 a day at most)
-MAX_RISK_PCT = 0.0025       # ...and never more than 0.25% of the account, so the size
-                            # shrinks after losses and the money lasts
-MAX_POSITION = 50_000.0     # never hold more than this many dollars of QQQ (or the account)
+SYMBOL = os.environ.get("BOT_SYMBOL", "QQQ")
+RANGE_MINUTES = 5            # opening range = the first 5-minute candle
+ENTRY_END = time(11, 30)     # no new trade from 11:30
+FLAT_TIME = time(15, 45)     # close anything still open from here on
+STOP_ADR = 0.10              # stop distance = 10% of the average daily range
+ADR_DAYS, SMA_DAYS = 14, 20  # lookbacks for the average daily range and the trend
+MAX_RISK = 100.0             # dollars risked per trade
+MAX_RISK_PCT = 0.0025        # ...and never more than 0.25% of the account
+MAX_POSITION = 100_000.0     # never hold more than this many dollars (or the account's equity)
+PLANNED_START = time(9, 33)  # when the scheduled run is meant to begin, to measure lateness
 
-NY = ZoneInfo("America/New_York")
+NY, UTC = ZoneInfo("America/New_York"), ZoneInfo("UTC")
 TRADE_API = "https://paper-api.alpaca.markets"   # paper only, on purpose
 DATA_API = "https://data.alpaca.markets"
 HEADERS = {
@@ -52,158 +56,216 @@ def api(method: str, url: str, body: dict | None = None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
                                  headers={**HEADERS, "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read()
-            return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise SystemExit(f"Alpaca error {e.code} on {method} {url}: {e.read().decode()[:300]}")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code >= 500 and attempt < 2:
+                clock.sleep(3)
+                continue
+            raise SystemExit(f"Alpaca error {e.code} on {method} {url}: {e.read().decode()[:300]}")
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 2:
+                raise
+            clock.sleep(3)
 
 
-# ── Market data ─────────────────────────────────────────────────────────────
-
-def bars_today(day_open: datetime, now: datetime) -> list[dict]:
-    """Completed 5-minute candles since the open (IEX feed: free and real time)."""
-    start = day_open.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
-    url = (f"{DATA_API}/v2/stocks/{SYMBOL}/bars?timeframe=5Min&feed=iex&limit=1000"
-           f"&adjustment=raw&start={start}")
-    bars = (api("GET", url) or {}).get("bars") or []
-    out = []
-    for b in bars:
-        t = datetime.fromisoformat(b["t"].replace("Z", "+00:00")).astimezone(NY)
-        if t + timedelta(minutes=5) <= now:          # only finished candles
-            out.append({"t": t, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"]})
-    return out
+def iso(t: datetime) -> str:
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def last_price() -> float:
-    q = api("GET", f"{DATA_API}/v2/stocks/{SYMBOL}/trades/latest?feed=iex")
-    return float(q["trade"]["p"])
+def get_bars(start: datetime, end: datetime | None, feed: str) -> list[dict]:
+    """5-minute candles, regular hours only, New York time."""
+    url = (f"{DATA_API}/v2/stocks/{SYMBOL}/bars?timeframe=5Min&adjustment=split&feed={feed}"
+           f"&limit=10000&start={iso(start)}" + (f"&end={iso(end)}" if end else ""))
+    out, token = [], None
+    while True:
+        d = api("GET", url + (f"&page_token={token}" if token else "")) or {}
+        for b in d.get("bars") or []:
+            t = datetime.fromisoformat(b["t"].replace("Z", "+00:00")).astimezone(NY)
+            if time(9, 30) <= t.time() < time(16, 0):
+                out.append({"t": t, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"]})
+        token = d.get("next_page_token")
+        if not token:
+            return out
 
 
-# ── Decisions ───────────────────────────────────────────────────────────────
+# ── Pure logic (no network), covered by test_bot.py ─────────────────────────
 
-def last_exit(orders: list[dict]) -> datetime | None:
-    """When today's latest trade finished, from the bot's own orders and their stop/target legs."""
-    times = [o[k] for parent in orders for o in [parent, *(parent.get("legs") or [])]
-             for k in ("filled_at", "canceled_at", "expired_at", "failed_at") if o.get(k)]
-    # whole seconds are enough, and Alpaca's nanoseconds don't parse on every Python
-    return max((datetime.fromisoformat(t[:19] + "+00:00").astimezone(NY) for t in times), default=None)
-
-
-def plan_trade(bars: list[dict], range_end: datetime, price: float,
-               after_exit: datetime | None = None, max_risk: float = MAX_RISK,
-               max_position: float = MAX_POSITION) -> dict:
-    """Pure logic, no network: decide what to do from today's candles and the price now.
-
-    after_exit: when today's previous trade closed. If set, only a new breakout counts: a
-    candle that finished after that and closed outside the range when the one before was inside.
-    """
-    rng = [b for b in bars if b["t"] < range_end]
-    if len(rng) < RANGE_MINUTES // 5:
-        return {"action": "wait", "why": "opening range not complete yet"}
-    hi, lo = max(b["h"] for b in rng), min(b["l"] for b in rng)
-    mid = (hi + lo) / 2
-    after = [b for b in bars if b["t"] >= range_end and b["t"].time() < ENTRY_END]
-    if after_exit is None:
-        sig = next((b for b in after if b["c"] > hi or b["c"] < lo), None)
-    else:
-        fresh = [b for prev, b in zip([rng[-1], *after], after)
-                 if b["t"] + timedelta(minutes=5) > after_exit
-                 and ((b["c"] > hi and prev["c"] <= hi) or (b["c"] < lo and prev["c"] >= lo))]
-        sig = fresh[-1] if fresh else None
-    info = {"range_high": hi, "range_low": lo}
-    if sig is None:
-        return {**info, "action": "none", "why": "no breakout yet" if after_exit is None else "no new breakout since the last trade"}
-    side = "buy" if sig["c"] > hi else "sell"
-    info["signal_time"] = sig["t"].strftime("%H:%M")
-    still_out = price > hi if side == "buy" else price < lo
-    if not still_out:
-        return {**info, "action": "none", "why": f"breakout at {info['signal_time']} has faded back into the range"}
-    stop = mid if STOP_MODE == "mid" else (lo if side == "buy" else hi)
-    risk = (price - stop) if side == "buy" else (stop - price)
-    if risk <= 0:
-        return {**info, "action": "none", "why": "price is past the stop already"}
-    qty = int(min(max_risk / risk, max_position / price))
-    if qty < 1:
-        return {**info, "action": "none", "why": f"1 share would risk ${risk:.2f}, over the ${max_risk:.0f} limit"}
-    target = price + RR * risk if side == "buy" else price - RR * risk
-    return {**info, "action": side, "qty": qty, "entry": round(price, 2),
-            "stop": round(stop, 2), "target": round(target, 2),
-            "risk_dollars": round(qty * risk, 2)}
+def daily_context(hist: list[dict], today: date) -> dict | None:
+    """Trend and average daily range from earlier full days (half days skipped, as in research.py)."""
+    days: dict[date, list[dict]] = {}
+    for b in hist:
+        if b["t"].date() < today:
+            days.setdefault(b["t"].date(), []).append(b)
+    full = [days[d] for d in sorted(days) if len(days[d]) >= 70]
+    if len(full) < max(ADR_DAYS, SMA_DAYS):
+        return None
+    closes = [d[-1]["c"] for d in full]
+    adr = sum(max(b["h"] for b in d) - min(b["l"] for b in d) for d in full[-ADR_DAYS:]) / ADR_DAYS
+    sma = sum(closes[-SMA_DAYS:]) / SMA_DAYS
+    return {"prev_close": closes[-1], "sma": sma, "adr": adr, "side": "buy" if closes[-1] > sma else "sell"}
 
 
-# ── One run ─────────────────────────────────────────────────────────────────
-
-def run(dry_run: bool = False) -> str:
-    clock = api("GET", f"{TRADE_API}/v2/clock")
-    now = datetime.fromisoformat(clock["timestamp"]).astimezone(NY)
-    today = now.date().isoformat()
-    cal = api("GET", f"{TRADE_API}/v2/calendar?start={today}&end={today}") or []
-    if not cal or cal[0]["date"] != today:
-        return f"{today}: market closed today. Nothing to do."
-    day_open = datetime.fromisoformat(f"{today}T{cal[0]['open']}").replace(tzinfo=NY)
-    day_close = datetime.fromisoformat(f"{today}T{cal[0]['close']}").replace(tzinfo=NY)
-    flat_at = min(datetime.combine(now.date(), FLAT_TIME, NY), day_close - timedelta(minutes=15))
+def find_signal(bars: list[dict], day_open: datetime, side: str, now: datetime) -> dict:
+    """Look at today's FINISHED candles. Returns the range and, if any, the signal candle."""
+    done = [b for b in bars if b["t"] + timedelta(minutes=5) <= now]
     range_end = day_open + timedelta(minutes=RANGE_MINUTES)
+    rng = [b for b in done if b["t"] < range_end]
+    if len(rng) < RANGE_MINUTES // 5:
+        return {"status": "wait", "why": "opening range not complete yet"}
+    hi, lo = max(b["h"] for b in rng), min(b["l"] for b in rng)
+    for b in done:
+        if b["t"] < range_end or b["t"].time() >= ENTRY_END:
+            continue
+        if b["c"] > hi or b["c"] < lo:
+            # the FIRST close outside the range decides the day, as in research.py:
+            # if it goes against the trend, there is no trade today
+            if (b["c"] > hi) == (side == "buy"):
+                return {"status": "signal", "range_high": hi, "range_low": lo, "signal_time": b["t"]}
+            return {"status": "skip", "range_high": hi, "range_low": lo,
+                    "why": f"first breakout ({b['t']:%H:%M}) went against the trend, so no trade today"}
+    return {"status": "none", "range_high": hi, "range_low": lo,
+            "why": f"no close outside {lo:.2f}-{hi:.2f} yet"}
 
-    position = api("GET", f"{TRADE_API}/v2/positions/{SYMBOL}")
-    acct = api("GET", f"{TRADE_API}/v2/account")
-    header = f"{now:%a %b %d %H:%M} ET | paper equity ${float(acct['equity']):,.2f}"
 
-    if now < day_open:
-        return f"{header}\nMarket not open yet."
-    if now >= flat_at:
-        if position:
-            if not dry_run:
-                api("DELETE", f"{TRADE_API}/v2/orders")
-                api("DELETE", f"{TRADE_API}/v2/positions/{SYMBOL}")
-            return (f"{header}\nEnd of day: closed {position['qty']} {SYMBOL} "
-                    f"(open P&L was ${float(position['unrealized_pl']):,.2f}).")
-        return f"{header}\nEnd of day: no open position."
+def size_trade(side: str, price: float, adr: float, equity: float) -> dict:
+    stop_dist = STOP_ADR * adr
+    stop = price - stop_dist if side == "buy" else price + stop_dist
+    risk_budget = min(MAX_RISK, equity * MAX_RISK_PCT)
+    qty = int(min(risk_budget / stop_dist, min(MAX_POSITION, equity) / price))
+    return {"qty": qty, "stop": round(stop, 2), "risk_dollars": round(qty * stop_dist, 2)}
 
-    if position:
-        return (f"{header}\nIn a trade: {position['qty']} {SYMBOL} from ${float(position['avg_entry_price']):.2f}, "
-                f"P&L ${float(position['unrealized_pl']):,.2f}. Stop and target are working at Alpaca.")
 
-    after = day_open.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
-    todays = api("GET", f"{TRADE_API}/v2/orders?status=all&symbols={SYMBOL}&after={after}&nested=true") or []
-    mine = [o for o in todays if o.get("client_order_id", "").startswith(f"orb-{today}")]
-    done = len(mine)
-    if done >= MAX_TRADES:
-        return f"{header}\nAll {MAX_TRADES} trades used today. Done."
-    if any(o.get("status") not in ("filled", "canceled", "expired", "rejected") for o in mine):
-        return f"{header}\nAn earlier order is still being worked. Nothing to do."
-    if now.time() >= LAST_ENTRY_RUN:
-        return f"{header}\nPast the entry window. Trades today: {done}."
+# ── Talking to Alpaca ───────────────────────────────────────────────────────
 
-    equity = float(acct["equity"])
-    p = plan_trade(bars_today(day_open, now), range_end, last_price(), last_exit(mine),
-                   max_risk=min(MAX_RISK, equity * MAX_RISK_PCT),
-                   max_position=min(MAX_POSITION, equity))
-    if p["action"] in ("wait", "none"):
-        rng = f" Range {p['range_low']:.2f}-{p['range_high']:.2f}." if "range_high" in p else ""
-        return f"{header}\nNo trade: {p['why']}.{rng}"
+class Day:
+    def __init__(self):
+        c = api("GET", f"{TRADE_API}/v2/clock")
+        self.now = datetime.fromisoformat(c["timestamp"]).astimezone(NY)
+        today = self.now.date().isoformat()
+        cal = api("GET", f"{TRADE_API}/v2/calendar?start={today}&end={today}") or []
+        self.open_today = bool(cal) and cal[0]["date"] == today
+        if self.open_today:
+            self.open = datetime.fromisoformat(f"{today}T{cal[0]['open']}").replace(tzinfo=NY)
+            self.close = datetime.fromisoformat(f"{today}T{cal[0]['close']}").replace(tzinfo=NY)
+            self.flat_at = min(datetime.combine(self.now.date(), FLAT_TIME, NY),
+                               self.close - timedelta(minutes=15))
+        self.today = today
 
-    order = {
-        "symbol": SYMBOL, "qty": str(p["qty"]), "side": p["action"], "type": "market",
-        "time_in_force": "day", "order_class": "bracket",
-        "take_profit": {"limit_price": f"{p['target']:.2f}"},
-        "stop_loss": {"stop_price": f"{p['stop']:.2f}"},
-        "client_order_id": f"orb-{today}-{done + 1}-{p['action']}",
-    }
+    def refresh(self):
+        c = api("GET", f"{TRADE_API}/v2/clock")
+        self.now = datetime.fromisoformat(c["timestamp"]).astimezone(NY)
+
+
+def account_line(now: datetime) -> str:
+    a = api("GET", f"{TRADE_API}/v2/account")
+    return f"{now:%a %b %d %H:%M} ET | {SYMBOL} | paper equity ${float(a['equity']):,.2f}", float(a["equity"])
+
+
+def traded_today(d: Day) -> bool:
+    orders = api("GET", f"{TRADE_API}/v2/orders?status=all&symbols={SYMBOL}&after={iso(d.open)}") or []
+    return any(o.get("client_order_id", "").startswith(f"orb5-{d.today}") for o in orders)
+
+
+def try_enter(d: Day, ctx: dict, dry_run: bool) -> tuple[bool, str]:
+    """One look at the market. Returns (finished_for_the_day, message)."""
+    if api("GET", f"{TRADE_API}/v2/positions/{SYMBOL}") or traded_today(d):
+        return True, "Already traded today (one trade a day)."
+    if d.now.time() >= ENTRY_END:
+        return True, f"No trade today: no breakout in the trend's direction before {ENTRY_END:%H:%M}."
+    bars = get_bars(d.open, None, "iex")
+    s = find_signal(bars, d.open, ctx["side"], d.now)
+    if s["status"] == "skip":
+        return True, f"No trade today: {s['why']}."
+    if s["status"] != "signal":
+        return False, s["why"]
+    price = float(api("GET", f"{DATA_API}/v2/stocks/{SYMBOL}/trades/latest?feed=iex")["trade"]["p"])
+    line, equity = account_line(d.now)
+    t = size_trade(ctx["side"], price, ctx["adr"], equity)
+    if t["qty"] < 1:
+        return True, f"Signal, but not even 1 share fits the ${MAX_RISK:.0f} risk limit."
+    order = {"symbol": SYMBOL, "qty": str(t["qty"]), "side": ctx["side"], "type": "market",
+             "time_in_force": "day", "order_class": "oto",
+             "stop_loss": {"stop_price": f"{t['stop']:.2f}"},
+             "client_order_id": f"orb5-{d.today}-{ctx['side']}"}
     if not dry_run:
         api("POST", f"{TRADE_API}/v2/orders", order)
-    word = "BOUGHT" if p["action"] == "buy" else "SHORTED"
-    return (f"{header}\n{'[dry run] would have ' if dry_run else ''}{word} {p['qty']} {SYMBOL} at about ${p['entry']}"
-            f" (breakout at {p['signal_time']}, trade {done + 1} of {MAX_TRADES} today).\nStop ${p['stop']}, target ${p['target']}, "
-            f"risking about ${p['risk_dollars']}. Range {p['range_low']:.2f}-{p['range_high']:.2f}.")
+    late = (d.now - s["signal_time"] - timedelta(minutes=5)).total_seconds() / 60
+    word = "BOUGHT" if ctx["side"] == "buy" else "SHORTED"
+    return True, (f"{'[dry run] would have ' if dry_run else ''}{word} {t['qty']} {SYMBOL} at about ${price:.2f}. "
+                  f"Breakout candle {s['signal_time']:%H:%M}, acted {late:.0f} min after it closed. "
+                  f"Stop ${t['stop']:.2f} (risk about ${t['risk_dollars']:.0f}), no target: held until stopped or 15:45.")
+
+
+def flatten(d: Day, dry_run: bool) -> str:
+    pos = api("GET", f"{TRADE_API}/v2/positions/{SYMBOL}")
+    if not pos:
+        return "End of day: no open position."
+    if not dry_run:
+        for o in api("GET", f"{TRADE_API}/v2/orders?status=open&symbols={SYMBOL}") or []:
+            api("DELETE", f"{TRADE_API}/v2/orders/{o['id']}")
+        api("DELETE", f"{TRADE_API}/v2/positions/{SYMBOL}")
+    return (f"End of day: {'[dry run] would close' if dry_run else 'closed'} {pos['qty']} {SYMBOL} "
+            f"from ${float(pos['avg_entry_price']):.2f}, P&L ${float(pos['unrealized_pl']):,.2f}.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--watch", action="store_true", help="watch the morning until a trade or 11:30")
+    ap.add_argument("--dry-run", action="store_true", help="decide, but place and close nothing")
+    a = ap.parse_args()
+
+    d = Day()
+    header, _ = account_line(d.now)
+    print(header, flush=True)
+    if not d.open_today:
+        print("Market closed today. Nothing to do.")
+        return
+    if d.now >= d.flat_at:
+        print(flatten(d, a.dry_run))
+        return
+    if d.now < d.open - timedelta(minutes=10) and not a.watch:
+        print("Market not open yet.")
+        return
+
+    pos = api("GET", f"{TRADE_API}/v2/positions/{SYMBOL}")
+    if pos and not a.watch:
+        print(f"In a trade: {pos['qty']} {SYMBOL} from ${float(pos['avg_entry_price']):.2f}, "
+              f"P&L ${float(pos['unrealized_pl']):,.2f}. The stop is working at Alpaca.")
+        return
+
+    # free data plans can't ask for the last 15 minutes of consolidated (SIP) data
+    hist = get_bars(d.open - timedelta(days=45), min(d.open, d.now) - timedelta(minutes=16), "sip")
+    ctx = daily_context(hist, d.now.date())
+    if ctx is None:
+        print("Not enough history to compute the trend and daily range.")
+        return
+    planned = datetime.combine(d.now.date(), PLANNED_START, NY)
+    print(f"Started {max(0, (d.now - planned).total_seconds() / 60):.0f} min after the planned {PLANNED_START:%H:%M}. "
+          f"Trend: {'UP (long only)' if ctx['side'] == 'buy' else 'DOWN (short only)'}; "
+          f"yesterday {ctx['prev_close']:.2f} vs 20-day avg {ctx['sma']:.2f}; avg daily range ${ctx['adr']:.2f}.",
+          flush=True)
+
+    while True:
+        done, msg = try_enter(d, ctx, a.dry_run)
+        if done or not a.watch:
+            print(msg)
+            return
+        # sleep until just after the next 5-minute candle finishes
+        nxt = d.now.replace(second=0, microsecond=0)
+        nxt += timedelta(minutes=5 - nxt.minute % 5, seconds=20)
+        if d.now < d.open:
+            nxt = d.open + timedelta(minutes=RANGE_MINUTES, seconds=20)
+        print(f"{d.now:%H:%M} {msg}; next look {nxt:%H:%M:%S}", flush=True)
+        clock.sleep(max(5, (nxt - d.now).total_seconds()))
+        d.refresh()
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dry-run", action="store_true", help="decide, but place and close nothing")
-    print(run(dry_run=ap.parse_args().dry_run))
+    main()
     sys.stdout.flush()

@@ -7,17 +7,23 @@ strategy could pass a funded-account (prop firm) challenge before paying for one
 
 ## The paper-trading bot
 
-`bot.py` trades QQQ on an Alpaca **paper** account (fake money) with the same rules,
-using a 30-minute opening range, stop in the middle of the range and a 1.5x target.
-Orders are brackets, so Alpaca closes the trade at the stop or target by itself.
-It takes up to 3 trades a day, one at a time, and each new one needs a new breakout before noon.
-Each trade risks $100 or 0.25% of the account, whichever is less, so about $300 a day at most
-(gaps and slippage can cost a bit more). The backtest below covers one trade a day, not three.
-A Claude scheduled task runs it at about 10:07, 11:07 and 12:07, and at 15:50 to close anything still open.
+`bot.py` trades on an Alpaca **paper** account (fake money). Strategy, from `research.py`
+(chosen on 2019-2022 QQQ data, then held up on 2023-2026 data it never saw):
+
+1. Trend: long only if yesterday closed above its 20-day average, otherwise short only.
+2. Opening range = the first 5-minute candle (9:30-9:35).
+3. The first 5-minute close outside the range decides the day: in the trend's direction,
+   enter at once; against it, no trade.
+4. Stop 10% of the average daily range away. No target. Close at 15:45. One trade a day, $100 risk.
+
+The edge depends on acting within minutes, so a Claude scheduled task starts `python bot.py --watch`
+at 9:33 and it watches each candle until it trades or 11:30. It prints how late it started.
+Set `BOT_SYMBOL` to trade something other than QQQ.
 
 ```bash
-python bot.py --dry-run   # show what it would do now, without trading
-python -m pytest -q       # check the decision logic
+python bot.py --dry-run          # one check, no orders
+python -m pytest -q              # decision logic, 10 checks
+python research.py qqq_5m.csv    # the 8-year study (download data with fetch_alpaca.py)
 ```
 
 ## Files
