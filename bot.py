@@ -42,6 +42,7 @@ MAX_RISK = 100.0             # dollars risked per trade
 MAX_RISK_PCT = 0.0025        # ...and never more than 0.25% of the account
 MAX_POSITION = 100_000.0     # never hold more than this many dollars (or the account's equity)
 PLANNED_START = time(9, 33)  # when the scheduled run is meant to begin, to measure lateness
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")   # phone notifications via ntfy.sh; empty = off
 
 NY, UTC = ZoneInfo("America/New_York"), ZoneInfo("UTC")
 TRADE_API = "https://paper-api.alpaca.markets"   # paper only, on purpose
@@ -72,6 +73,23 @@ def api(method: str, url: str, body: dict | None = None):
             if attempt == 2:
                 raise
             clock.sleep(3)
+
+
+def notify(title: str, message: str, tags: str = "chart_with_upwards_trend", priority: str = "default"):
+    """Send a phone notification through ntfy.sh. Never stops the bot if it fails."""
+    if not NTFY_TOPIC:
+        return False
+    req = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}", data=message.encode(), method="POST",
+                                 headers={"Title": title, "Tags": tags, "Priority": priority})
+    for attempt in range(3):
+        try:
+            urllib.request.urlopen(req, timeout=15).read()
+            return True
+        except Exception as e:                               # noqa: BLE001 - a notification is never worth a crash
+            if attempt == 2:
+                print(f"(notification not sent: {e})", flush=True)
+                return False
+            clock.sleep(10 * (attempt + 1))
 
 
 def iso(t: datetime) -> str:
@@ -220,7 +238,24 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--watch", action="store_true", help="watch the morning until a trade or 11:30")
     ap.add_argument("--dry-run", action="store_true", help="decide, but place and close nothing")
+    ap.add_argument("--test-notify", action="store_true", help="send a test phone notification and exit")
     a = ap.parse_args()
+    if a.test_notify:
+        if not NTFY_TOPIC:
+            raise SystemExit("NTFY_TOPIC is not set, so there is nowhere to send notifications.")
+        ok = notify(f"{SYMBOL} bot: test", "Notifications work. You'll hear from the bot after each trade "
+                    "decision and when it closes a trade.", tags="white_check_mark")
+        print(f"Test notification {'sent to' if ok else 'FAILED for'} ntfy topic {NTFY_TOPIC}.")
+        return
+    try:
+        run(a)
+    except BaseException as e:                               # report crashes and Alpaca errors too
+        if not a.dry_run and not isinstance(e, KeyboardInterrupt):
+            notify(f"{SYMBOL} bot: ERROR", str(e)[:500] or type(e).__name__, tags="warning", priority="high")
+        raise
+
+
+def run(a):
 
     d = Day()
     header, _ = account_line(d.now)
@@ -229,7 +264,10 @@ def main():
         print("Market closed today. Nothing to do.")
         return
     if d.now >= d.flat_at:
-        print(flatten(d, a.dry_run))
+        msg = flatten(d, a.dry_run)
+        print(msg)
+        if not a.dry_run and "closed" in msg:
+            notify(f"{SYMBOL} bot: trade closed", msg, tags="checkered_flag")
         return
     if d.now < d.open - timedelta(minutes=10) and not a.watch:
         print("Market not open yet.")
@@ -248,6 +286,7 @@ def main():
         print("Not enough history to compute the trend and daily range.")
         return
     planned = datetime.combine(d.now.date(), PLANNED_START, NY)
+    late_line = f"Started {max(0, (d.now - planned).total_seconds() / 60):.0f} min after the planned {PLANNED_START:%H:%M}."
     print(f"Started {max(0, (d.now - planned).total_seconds() / 60):.0f} min after the planned {PLANNED_START:%H:%M}. "
           f"Trend: {'UP (long only)' if ctx['side'] == 'buy' else 'DOWN (short only)'}; "
           f"yesterday {ctx['prev_close']:.2f} vs 20-day avg {ctx['sma']:.2f}; avg daily range ${ctx['adr']:.2f}.",
@@ -257,6 +296,10 @@ def main():
         done, msg = try_enter(d, ctx, a.dry_run)
         if done or not a.watch:
             print(msg)
+            if a.watch and not a.dry_run:
+                traded = msg.startswith(("BOUGHT", "SHORTED"))
+                notify(f"{SYMBOL} bot: {msg.split(' ')[0] if traded else 'no trade today'}",
+                       f"{msg}\n{late_line}", tags="moneybag" if traded else "zzz")
             return
         # sleep until just after the next 5-minute candle finishes
         nxt = d.now.replace(second=0, microsecond=0)
