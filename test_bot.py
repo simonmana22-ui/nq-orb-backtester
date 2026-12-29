@@ -1,108 +1,85 @@
 """Checks for the bot's decision logic (no network). Run: python -m pytest -q"""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import bot
 
 NY = ZoneInfo("America/New_York")
 OPEN = datetime(2026, 12, 28, 9, 30, tzinfo=NY)
-END = OPEN + timedelta(minutes=bot.RANGE_MINUTES)
 
 
-def candles(closes, start=OPEN, hi_pad=0.2, lo_pad=0.2):
+def day(d: date, closes, hi_pad=1.0, lo_pad=1.0, n=78):
+    start = datetime(d.year, d.month, d.day, 9, 30, tzinfo=NY)
     return [{"t": start + timedelta(minutes=5 * i), "o": c, "h": c + hi_pad, "l": c - lo_pad, "c": c}
-            for i, c in enumerate(closes)]
+            for i, c in enumerate((closes * n)[:n])]
 
 
-RANGE = candles([100, 101, 100.5, 99.5, 100, 100.8])          # range 99.3 - 101.2, mid 100.25
+def history(final_closes):
+    """One full day per price, oldest first, every day's range = 2 + 0 = 2.0 (hi_pad + lo_pad)."""
+    out, d = [], date(2026, 11, 1)
+    for p in final_closes:
+        out += day(d, [p])
+        d += timedelta(days=1)
+    return out
 
 
-def test_waits_until_range_complete():
-    assert bot.plan_trade(RANGE[:3], END, 100)["action"] == "wait"
+def test_trend_and_adr():
+    ctx = bot.daily_context(history([100] * 19 + [110]), date(2026, 12, 28))
+    assert ctx["side"] == "buy" and abs(ctx["adr"] - 2.0) < 1e-9 and abs(ctx["sma"] - 100.5) < 1e-9
+    ctx = bot.daily_context(history([100] * 19 + [90]), date(2026, 12, 28))
+    assert ctx["side"] == "sell"
 
 
-def test_no_breakout():
-    assert bot.plan_trade(RANGE + candles([100.5, 100.9], END), END, 100.6)["action"] == "none"
+def test_half_days_and_today_are_ignored():
+    h = history([100] * 20) + day(date(2026, 12, 28), [500])            # today must not count
+    h += day(date(2026, 11, 30), [999], n=40)                          # a half day must not count
+    assert abs(bot.daily_context(h, date(2026, 12, 28))["prev_close"] - 100) < 1e-9
 
 
-def test_long_breakout_bracket():
-    p = bot.plan_trade(RANGE + candles([101.0, 101.5], END), END, 101.6)
-    assert p["action"] == "buy"
-    assert p["stop"] == 100.25                                  # middle of the range
-    risk = 101.6 - 100.25
-    assert abs(p["target"] - round(101.6 + bot.RR * risk, 2)) < 1e-9
-    assert p["qty"] == int(min(bot.MAX_RISK / risk, bot.MAX_POSITION / 101.6))
-    assert p["risk_dollars"] <= bot.MAX_RISK
+def test_not_enough_history():
+    assert bot.daily_context(history([100] * 10), date(2026, 12, 28)) is None
 
 
-def test_short_breakout():
-    p = bot.plan_trade(RANGE + candles([99.0], END), END, 98.9)
-    assert p["action"] == "sell" and p["stop"] == 100.25 and p["target"] < 98.9
+def bars(closes):
+    return [{"t": OPEN + timedelta(minutes=5 * i), "o": c, "h": c + 0.5, "l": c - 0.5, "c": c}
+            for i, c in enumerate(closes)]                             # first candle: range 99.5-100.5
 
 
-def test_faded_breakout_is_skipped():
-    p = bot.plan_trade(RANGE + candles([101.5], END), END, 100.9)
-    assert p["action"] == "none" and "faded" in p["why"]
+def test_waits_for_first_candle_to_finish():
+    assert bot.find_signal(bars([100]), OPEN, "buy", OPEN + timedelta(minutes=4))["status"] == "wait"
 
 
-def test_breakouts_after_noon_ignored():
-    late = candles([105], datetime(2026, 12, 28, 12, 5, tzinfo=NY))
-    assert bot.plan_trade(RANGE + late, END, 105)["action"] == "none"
+def test_long_signal_needs_close_above_range_high():
+    b = bars([100, 100.4, 100.9])
+    assert bot.find_signal(b, OPEN, "buy", OPEN + timedelta(minutes=10))["status"] == "none"
+    s = bot.find_signal(b, OPEN, "buy", OPEN + timedelta(minutes=15))
+    assert s["status"] == "signal" and s["signal_time"] == OPEN + timedelta(minutes=10)
 
 
-def test_reentry_needs_a_new_breakout():
-    still_out = RANGE + candles([101.5, 102, 103, 103.2], END)
-    exit_at = END + timedelta(minutes=12)
-    assert bot.plan_trade(still_out, END, 103.2, exit_at)["action"] == "none"
-    again = RANGE + candles([101.5, 102, 100.5, 101.6], END)
-    p = bot.plan_trade(again, END, 101.7, exit_at)
-    assert p["action"] == "buy" and p["signal_time"] == "10:15"
-    flipped = RANGE + candles([101.5, 100.0, 99.0], END)
-    assert bot.plan_trade(flipped, END, 98.9, END + timedelta(minutes=8))["action"] == "sell"
+def test_trend_direction_only():
+    b = bars([100, 99.0])                                              # breaks DOWN
+    assert bot.find_signal(b, OPEN, "buy", OPEN + timedelta(minutes=10))["status"] == "skip"
+    assert bot.find_signal(b, OPEN, "sell", OPEN + timedelta(minutes=10))["status"] == "signal"
 
 
-def fake_run(monkeypatch, n_done, equity=100_000, status="filled", position=None):
-    """One run at 10:21 with n_done trades already closed at 10:12, and a new breakout at 10:15."""
-    now, sent = datetime(2026, 12, 28, 10, 21, tzinfo=NY), []
-    orders = [{"client_order_id": f"orb-2026-12-28-{i + 1}-buy", "status": status,
-               "filled_at": "2026-12-28T15:06:00.123456789Z",
-               "legs": [{"filled_at": "2026-12-28T15:12:00.123456789Z"}, {"filled_at": None}]}
-              for i in range(n_done)]
-
-    def api(method, url, body=None):
-        if method == "POST":
-            return sent.append(body)
-        if "/clock" in url:
-            return {"timestamp": now.isoformat()}
-        if "/calendar" in url:
-            return [{"date": "2026-12-28", "open": "09:30", "close": "16:00"}]
-        if "/positions" in url:
-            return position
-        if "/account" in url:
-            return {"equity": str(equity)}
-        return orders
-
-    monkeypatch.setattr(bot, "api", api)
-    monkeypatch.setattr(bot, "bars_today", lambda *_: RANGE + candles([101.5, 102, 100.5, 101.6], END))
-    monkeypatch.setattr(bot, "last_price", lambda: 101.7)
-    return bot.run(), sent
+def test_first_breakout_against_trend_ends_the_day():
+    b = bars([100, 99.0, 100, 101.5])                                  # down first, then up
+    assert bot.find_signal(b, OPEN, "buy", OPEN + timedelta(minutes=20))["status"] == "skip"
 
 
-def test_three_trades_a_day_then_stops(monkeypatch):
-    for done in (0, 1, 2):
-        out, sent = fake_run(monkeypatch, done)
-        assert len(sent) == 1 and f"trade {done + 1} of 3" in out
-        assert sent[0]["client_order_id"] == f"orb-2026-12-28-{done + 1}-buy"
-    out, sent = fake_run(monkeypatch, 3)
-    assert not sent and "All 3 trades used" in out
+def test_unfinished_candle_is_not_a_signal():
+    assert bot.find_signal(bars([100, 101]), OPEN, "buy", OPEN + timedelta(minutes=8))["status"] == "none"
 
 
-def test_never_two_at_once(monkeypatch):
-    assert not fake_run(monkeypatch, 1, status="new")[1]
-    pos = {"qty": "5", "avg_entry_price": "101", "unrealized_pl": "1"}
-    assert not fake_run(monkeypatch, 1, position=pos)[1]
+def test_no_signal_after_entry_end():
+    b = bars([100] + [100] * 23 + [105])                               # candle at 11:30 breaks out
+    assert b[-1]["t"].time() == bot.ENTRY_END
+    assert bot.find_signal(b, OPEN, "buy", OPEN + timedelta(hours=3))["status"] == "none"
 
 
-def test_risk_capped_by_dollars_and_account(monkeypatch):
-    risk = 101.7 - 100.25
-    assert int(fake_run(monkeypatch, 0)[1][0]["qty"]) == int(100 / risk)
-    assert int(fake_run(monkeypatch, 0, equity=10_000)[1][0]["qty"]) == int(25 / risk)
+def test_sizing_risk_and_stop():
+    t = bot.size_trade("buy", 600.0, adr=8.0, equity=100_000)        # stop 0.8 away
+    assert t["stop"] == 599.2 and t["qty"] == 125 and t["risk_dollars"] <= bot.MAX_RISK
+    t = bot.size_trade("sell", 600.0, adr=8.0, equity=100_000)
+    assert t["stop"] == 600.8
+    t = bot.size_trade("buy", 600.0, adr=8.0, equity=20_000)         # 0.25% of 20k = $50; cap = equity
+    assert t["risk_dollars"] <= 50 and t["qty"] * 600 <= 20_000
