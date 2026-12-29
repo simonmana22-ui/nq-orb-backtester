@@ -81,5 +81,13 @@ def test_sizing_risk_and_stop():
     assert t["stop"] == 599.2 and t["qty"] == 125 and t["risk_dollars"] <= bot.MAX_RISK
     t = bot.size_trade("sell", 600.0, adr=8.0, equity=100_000)
     assert t["stop"] == 600.8
+
+
+def test_stop_follows_the_real_fill_and_keeps_risk_on_plan():
+    # today's trade: quote 678.85 but filled at 679.13641; stop must move up with the fill
+    stop = bot.stop_from_fill("buy", 679.13641, 1.27)
+    assert stop == 677.87 and (679.13641 - stop) <= 1.27
+    stop = bot.stop_from_fill("sell", 679.13641, 1.27)
+    assert stop == 680.40 and (stop - 679.13641) <= 1.27
     t = bot.size_trade("buy", 600.0, adr=8.0, equity=20_000)         # 0.25% of 20k = $50; cap = equity
     assert t["risk_dollars"] <= 50 and t["qty"] * 600 <= 20_000

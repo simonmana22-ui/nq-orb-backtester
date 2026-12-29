@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time as clock
@@ -152,11 +153,21 @@ def find_signal(bars: list[dict], day_open: datetime, side: str, now: datetime) 
 
 
 def size_trade(side: str, price: float, adr: float, equity: float) -> dict:
+    """Shares to buy. The risk depends only on the stop DISTANCE, which is fixed, so the
+    size is right whatever price the order fills at; the price only matters for the cap."""
     stop_dist = STOP_ADR * adr
-    stop = price - stop_dist if side == "buy" else price + stop_dist
     risk_budget = min(MAX_RISK, equity * MAX_RISK_PCT)
     qty = int(min(risk_budget / stop_dist, min(MAX_POSITION, equity) / price))
-    return {"qty": qty, "stop": round(stop, 2), "risk_dollars": round(qty * stop_dist, 2)}
+    return {"qty": qty, "stop_dist": stop_dist, "stop": stop_from_fill(side, price, stop_dist),
+            "risk_dollars": round(qty * stop_dist, 2)}
+
+
+def stop_from_fill(side: str, fill: float, stop_dist: float) -> float:
+    """Stop measured from the ACTUAL fill, as in research.py (entry - 10% of the daily range).
+    Rounded to the cent on the side that keeps the risk at or under the plan."""
+    if side == "buy":
+        return math.ceil(round((fill - stop_dist) * 100, 6)) / 100
+    return math.floor(round((fill + stop_dist) * 100, 6)) / 100
 
 
 # ── Talking to Alpaca ───────────────────────────────────────────────────────
@@ -209,17 +220,64 @@ def try_enter(d: Day, ctx: dict, dry_run: bool) -> tuple[bool, str]:
     t = size_trade(ctx["side"], price, ctx["adr"], equity)
     if t["qty"] < 1:
         return True, f"Signal, but not even 1 share fits the ${MAX_RISK:.0f} risk limit."
-    order = {"symbol": SYMBOL, "qty": str(t["qty"]), "side": ctx["side"], "type": "market",
-             "time_in_force": "day", "order_class": "oto",
-             "stop_loss": {"stop_price": f"{t['stop']:.2f}"},
-             "client_order_id": f"orb5-{d.today}-{ctx['side']}"}
-    if not dry_run:
-        api("POST", f"{TRADE_API}/v2/orders", order)
     late = (d.now - s["signal_time"] - timedelta(minutes=5)).total_seconds() / 60
     word = "BOUGHT" if ctx["side"] == "buy" else "SHORTED"
-    return True, (f"{'[dry run] would have ' if dry_run else ''}{word} {t['qty']} {SYMBOL} at about ${price:.2f}. "
+    if dry_run:
+        return True, (f"[dry run] would have {word} {t['qty']} {SYMBOL} at about ${price:.2f}, stop about "
+                      f"${t['stop']:.2f}. Breakout candle {s['signal_time']:%H:%M}, {late:.0f} min ago.")
+    fill, qty, stop = place_entry(d, ctx["side"], t["qty"], t["stop_dist"])
+    return True, (f"{word} {qty} {SYMBOL} at ${fill:.2f} (last price before the order ${price:.2f}). "
                   f"Breakout candle {s['signal_time']:%H:%M}, acted {late:.0f} min after it closed. "
-                  f"Stop ${t['stop']:.2f} (risk about ${t['risk_dollars']:.0f}), no target: held until stopped or 15:45.")
+                  f"Stop ${stop:.2f}, set from the actual fill (risk ${qty * abs(fill - stop):.0f}); "
+                  f"no target: held until stopped or 15:45.")
+
+
+def place_entry(d: Day, side: str, qty: int, stop_dist: float) -> tuple[float, int, float]:
+    """Market order, wait for the fill, then place the stop measured from the real fill price.
+    If the stop can't be placed, close the position at once rather than hold it unprotected."""
+    o = api("POST", f"{TRADE_API}/v2/orders", {
+        "symbol": SYMBOL, "qty": str(qty), "side": side, "type": "market", "time_in_force": "day",
+        "client_order_id": f"orb5-{d.today}-{side}"})
+    for _ in range(60):                                       # up to ~30 s; a QQQ market order fills in well under 1 s
+        o = api("GET", f"{TRADE_API}/v2/orders/{o['id']}")
+        if o["status"] in ("filled", "canceled", "expired", "rejected"):
+            break
+        clock.sleep(0.5)
+    if o["status"] != "filled":
+        if o["status"] not in ("canceled", "expired", "rejected"):
+            api("DELETE", f"{TRADE_API}/v2/orders/{o['id']}")
+            o = api("GET", f"{TRADE_API}/v2/orders/{o['id']}")
+    filled = int(float(o.get("filled_qty") or 0))
+    if filled < 1:
+        raise SystemExit(f"Entry order did not fill (status {o['status']}). No position was opened.")
+    fill = float(o["filled_avg_price"])
+    stop = stop_from_fill(side, fill, stop_dist)
+    exit_side = "sell" if side == "buy" else "buy"
+    try:
+        api("POST", f"{TRADE_API}/v2/orders", {
+            "symbol": SYMBOL, "qty": str(filled), "side": exit_side, "type": "stop",
+            "stop_price": f"{stop:.2f}", "time_in_force": "day", "client_order_id": f"orb5-{d.today}-stop"})
+    except SystemExit as e:                                   # e.g. price already beyond the stop
+        api("DELETE", f"{TRADE_API}/v2/positions/{SYMBOL}")
+        raise SystemExit(f"Could not place the stop ({e}); closed the position right away to stay safe.")
+    return fill, filled, stop
+
+
+def day_summary(d: Day) -> str:
+    """Today's trade from Alpaca's own records, plus the account's change on the day."""
+    orders = api("GET", f"{TRADE_API}/v2/orders?status=all&symbols={SYMBOL}&after={iso(d.open)}&nested=true") or []
+    fills = [o for parent in orders for o in [parent, *(parent.get("legs") or [])]
+             if o.get("status") in ("filled", "partially_filled") and float(o.get("filled_qty") or 0) > 0]
+    acct = api("GET", f"{TRADE_API}/v2/account")
+    day_pl = float(acct["equity"]) - float(acct["last_equity"])
+    if not fills:
+        trade = "No trade today."
+    else:
+        fills.sort(key=lambda o: o["filled_at"])
+        legs = [f"{o['side']} {int(float(o['filled_qty']))} at ${float(o['filled_avg_price']):.2f} "
+                f"({datetime.fromisoformat(o['filled_at'][:19] + '+00:00').astimezone(NY):%H:%M})" for o in fills]
+        trade = "Trade: " + ", then ".join(legs) + "."
+    return f"{trade} Today's P&L ${day_pl:+,.2f}. Paper equity ${float(acct['equity']):,.2f}."
 
 
 def flatten(d: Day, dry_run: bool) -> str:
@@ -266,8 +324,10 @@ def run(a):
     if d.now >= d.flat_at:
         msg = flatten(d, a.dry_run)
         print(msg)
-        if not a.dry_run and "closed" in msg:
-            notify(f"{SYMBOL} bot: trade closed", msg, tags="checkered_flag")
+        if not a.dry_run:
+            summary = day_summary(d)
+            print(summary)
+            notify(f"{SYMBOL} bot: end of day", f"{msg}\n{summary}", tags="checkered_flag")
         return
     if d.now < d.open - timedelta(minutes=10) and not a.watch:
         print("Market not open yet.")
