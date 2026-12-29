@@ -24,7 +24,8 @@ if [ ! -s "$ENV_FILE" ]; then
   read -r  -p "Key ID (starts with PK): " KEY_ID </dev/tty
   read -rs -p "Secret Key: " SECRET </dev/tty; echo
   umask 077
-  printf 'ALPACA_KEY_ID=%s\nALPACA_SECRET_KEY=%s\n' "$KEY_ID" "$SECRET" > "$ENV_FILE"
+  read -r  -p "ntfy topic for phone notifications (Enter to skip): " TOPIC </dev/tty
+  printf 'ALPACA_KEY_ID=%s\nALPACA_SECRET_KEY=%s\nNTFY_TOPIC=%s\n' "$KEY_ID" "$SECRET" "$TOPIC" > "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
 
