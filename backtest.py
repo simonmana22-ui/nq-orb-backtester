@@ -60,6 +60,30 @@ def load_data(refresh: bool = False) -> pd.DataFrame:
     return old
 
 
+def load_tradingview(path: str) -> pd.DataFrame:
+    """Read a CSV exported from TradingView ("Export chart data").
+    Works with either time format (Unix seconds or ISO dates). Volume is optional."""
+    raw = pd.read_csv(path)
+    raw.columns = [c.strip().lower() for c in raw.columns]
+    if "time" not in raw.columns:
+        raise SystemExit(f"{path}: no 'time' column. Is this a TradingView chart export?")
+    t = raw["time"]
+    if pd.api.types.is_numeric_dtype(t):
+        idx = pd.to_datetime(t, unit="s", utc=True)
+    else:
+        idx = pd.to_datetime(t, utc=True)
+    df = pd.DataFrame({
+        "Open": raw["open"].values, "High": raw["high"].values,
+        "Low": raw["low"].values, "Close": raw["close"].values,
+        "Volume": raw["volume"].values if "volume" in raw.columns else 0,
+    }, index=idx.dt.tz_convert(TZ))
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    step = df.index.to_series().diff().mode().iloc[0]
+    if step != pd.Timedelta(minutes=5):
+        raise SystemExit(f"{path}: candles are {step} apart. Export from a 5-minute chart.")
+    return df
+
+
 # ── Backtest ────────────────────────────────────────────────────────────────
 
 def _t(s: str):
@@ -208,6 +232,7 @@ def grid(df: pd.DataFrame, base: Settings) -> pd.DataFrame:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--refresh", action="store_true", help="download the latest data first")
+    ap.add_argument("--csv", help="use a TradingView export instead of Yahoo data")
     ap.add_argument("--max-risk", type=float, default=Settings.max_risk)
     ap.add_argument("--stop", choices=["mid", "other_side"], default=Settings.stop_mode)
     ap.add_argument("--rr", type=float, default=Settings.rr)
@@ -217,7 +242,7 @@ def main():
     a = ap.parse_args()
 
     pd.set_option("display.width", 140)
-    df = load_data(refresh=a.refresh)
+    df = load_tradingview(a.csv) if a.csv else load_data(refresh=a.refresh)
     print(f"Data: {df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d}\n")
     s = Settings(max_risk=a.max_risk, stop_mode=a.stop, rr=a.rr,
                  range_minutes=a.range_minutes, entry_end=a.entry_end)
