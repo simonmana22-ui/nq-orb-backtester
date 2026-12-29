@@ -178,6 +178,8 @@ def try_enter(d: Day, ctx: dict, dry_run: bool) -> tuple[bool, str]:
         return True, "Already traded today (one trade a day)."
     if d.now.time() >= ENTRY_END:
         return True, f"No trade today: no breakout in the trend's direction before {ENTRY_END:%H:%M}."
+    if d.now < d.open + timedelta(minutes=RANGE_MINUTES):
+        return False, "waiting for the opening range to finish"
     bars = get_bars(d.open, None, "iex")
     s = find_signal(bars, d.open, ctx["side"], d.now)
     if s["status"] == "skip":
