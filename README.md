@@ -10,6 +10,9 @@ strategy could pass a funded-account (prop firm) challenge before paying for one
 `bot.py` trades QQQ on an Alpaca **paper** account (fake money) with the same rules,
 using a 30-minute opening range, stop in the middle of the range and a 1.5x target.
 Orders are brackets, so Alpaca closes the trade at the stop or target by itself.
+It takes up to 3 trades a day, one at a time, and each new one needs a new breakout before noon.
+Each trade risks $100 or 0.25% of the account, whichever is less, so about $300 a day at most
+(gaps and slippage can cost a bit more). The backtest below covers one trade a day, not three.
 A Claude scheduled task runs it at about 10:07, 11:07 and 12:07, and at 15:50 to close anything still open.
 
 ```bash
