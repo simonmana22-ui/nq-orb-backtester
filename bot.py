@@ -277,7 +277,7 @@ def day_summary(d: Day) -> str:
         legs = [f"{o['side']} {int(float(o['filled_qty']))} at ${float(o['filled_avg_price']):.2f} "
                 f"({datetime.fromisoformat(o['filled_at'][:19] + '+00:00').astimezone(NY):%H:%M})" for o in fills]
         trade = "Trade: " + ", then ".join(legs) + "."
-    return f"{trade} Today's P&L ${day_pl:+,.2f}. Paper equity ${float(acct['equity']):,.2f}."
+    return f"{trade} Account P&L today (both bots) ${day_pl:+,.2f}. Paper equity ${float(acct['equity']):,.2f}."
 
 
 def flatten(d: Day, dry_run: bool) -> str:
