@@ -26,6 +26,24 @@ python -m pytest -q              # decision logic, 10 checks
 python research.py qqq_5m.csv    # the 8-year study (download data with fetch_alpaca.py)
 ```
 
+## The buy-the-dip bot
+
+`dip_bot.py` trades SPY, IWM and DIA on the same Alpaca **paper** account (QQQ is left to `bot.py`).
+Strategy, from `research_mr.py` (chosen on 2016-2020, held up on 2021-2026):
+
+1. Only when the fund closed above its 200-day average (uptrend).
+2. Buy after a sharp dip: 2-day RSI below 15 at the close.
+3. Sell when 2-day RSI closes above 70, or after 10 trading days.
+4. Decisions use the close; orders are market-on-open for the next morning. $20,000 per fund.
+
+A Claude scheduled task runs `python dip_bot.py` at 19:07 New York time on weekdays (Alpaca accepts
+market-on-open orders from 19:00 to 09:28). Its trades match `research_mr.py` on all 458 trades from 2016-2026.
+
+```bash
+python dip_bot.py --dry-run      # decide, place nothing
+python research_mr.py data/      # the study (daily CSVs named spy_1d.csv etc.)
+```
+
 ## Files
 
 | File | What it is |
