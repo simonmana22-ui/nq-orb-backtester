@@ -133,6 +133,9 @@ def main():
     cal = api("GET", f"{TRADE_API}/v2/calendar?start={today}&end={today}") or []
     if not cal or cal[0]["date"] != str(today):
         print(f"{today}: market closed today. Nothing to do.")
+        if not a.dry_run:
+            notify("Dip bot: market closed", f"{now:%A %b %d}: no trading today, so no orders. "
+                   "Back next trading day.", tags="calendar")
         return
     close_t = datetime.combine(today, time.fromisoformat(cal[0]["close"]), NY)
     if now < close_t + timedelta(minutes=20):
