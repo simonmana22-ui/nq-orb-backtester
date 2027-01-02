@@ -320,6 +320,9 @@ def run(a):
     print(header, flush=True)
     if not d.open_today:
         print("Market closed today. Nothing to do.")
+        if a.watch and not a.dry_run:                        # say so, so a quiet holiday doesn't look like a failure
+            notify(f"{SYMBOL} bot: market closed", f"{d.now:%A %b %d}: the stock market is closed today "
+                   "(holiday or weekend). No trading; the bot will run again next trading day.", tags="calendar")
         return
     if d.now >= d.flat_at:
         msg = flatten(d, a.dry_run)
